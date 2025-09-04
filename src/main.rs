@@ -17,22 +17,26 @@ use actix_cors::Cors;
 use actix_error::ErrorBadRequest;
 use actix_multipart::Multipart;
 use actix_web::{
+    dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
     error as actix_error, middleware, web, App, HttpRequest, HttpResponse, HttpServer,
 };
 use anyhow::Result;
 use clap::Parser;
 use dotenvy::dotenv;
 use error::{to_str_err, ApiResult, MyError};
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::Either};
 use image::ImageFormat;
 use log::debug;
 use serde_json::json;
 use std::fs::File;
 use std::io::Write;
+use std::future::{ready, Ready};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{env, io};
 
 use crate::error::img_error;
+use crate::rate_limiter::RateLimiter;
 
 mod error;
 #[cfg(test)]
@@ -40,6 +44,9 @@ mod tests;
 
 mod crypto;
 mod nonce;
+mod rate_limiter;
+#[cfg(test)]
+mod security_tests;
 
 /// Gets the header value from an [`HttpRequest`](HttpRequest) object.
 ///
@@ -111,6 +118,17 @@ fn verify_signature_nonce_range(secret_key: &str, nonce: &[u64], signature: &str
 async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
     let mut save_result: Result<(), io::Error> = Ok(());
     let max_size = 20 * 1024 * 1024; // 20mb
+    
+    // Define allowed MIME types
+    let allowed_mime_types = vec![
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "application/pdf",
+        "text/plain",
+        "application/json",
+    ];
 
     let mut out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
     let secret_key = env::var("SECRET_KEY").expect("SECRET_KEY not set");
@@ -137,8 +155,23 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
 
     let dir_index = if let Ok(dir_index) = get_header_value("X-Dir-Index", &req) {
         debug!("client req dir_index: {}", dir_index);
+        
+        // Validate dir_index to prevent injection attacks
+        if !dir_index.chars().all(|c| c.is_alphanumeric() || c == '_') 
+            || dir_index.is_empty() 
+            || dir_index.len() > 32 {
+            return Err(ErrorBadRequest("Invalid directory index.").into());
+        }
+        
         out_dir = env::var(format!("OUT_DIR_{}", dir_index))
             .map_err(|_| ErrorBadRequest(format!("Unknown dir index: {}", dir_index)))?;
+        
+        // Validate the resolved directory path
+        let out_dir_path = std::path::Path::new(&out_dir);
+        if !out_dir_path.exists() || !out_dir_path.is_dir() {
+            return Err(ErrorBadRequest("Invalid output directory.").into());
+        }
+        
         Some(dir_index)
     } else {
         None
@@ -157,8 +190,15 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
 
         debug!("filename: {}", filename);
 
-        // filename cannot contains /
-        if filename.contains('/') {
+        // Validate filename to prevent path traversal attacks
+        if filename.contains('/') 
+            || filename.contains('\\')
+            || filename.contains("..")
+            || filename.starts_with('.')
+            || filename.contains('\0')
+            || filename.contains('%')
+            || filename.is_empty()
+            || filename.len() > 255 {
             return Err(ErrorBadRequest("Invalid filename.").into());
         }
 
@@ -175,6 +215,14 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
         }
 
         debug!("mime_type: {:?}", mime_type);
+        
+        // Validate MIME type
+        if let Some(ref mime) = mime_type {
+            let mime_str = mime.essence_str();
+            if !allowed_mime_types.contains(&mime_str) {
+                return Err(ErrorBadRequest(format!("File type '{}' is not allowed", mime_str)).into());
+            }
+        }
 
         let a_nonce = nonce::nonce();
         let tmp_filepath_internal = format!("{}/tmp-{}-{}", out_dir, a_nonce, &filename);
@@ -210,10 +258,16 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
                         Some(ImageFormat::Jpeg) => {
                             extension = Some("jpg".to_string());
                         }
+                        Some(ImageFormat::Gif) => {
+                            extension = Some("gif".to_string());
+                        }
+                        Some(ImageFormat::WebP) => {
+                            extension = Some("webp".to_string());
+                        }
                         _ => {
                             save_result = Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                "Invalid file format. Must be JPEG or PNG.",
+                                "Invalid image format. Must be JPEG, PNG, GIF, or WebP.",
                             ));
                             break;
                         }
@@ -241,13 +295,20 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
         Ok(_) => {
             // calculate hash and rename it accordingly
             if let Some(tmp_filepath) = tmp_filepath {
+                // Additional validation: ensure file was written and is not empty
+                let metadata = std::fs::metadata(&tmp_filepath)?;
+                if metadata.len() == 0 {
+                    std::fs::remove_file(&tmp_filepath).ok();
+                    return Err(ErrorBadRequest("Empty file not allowed").into());
+                }
+                
                 let hash = move_by_hash(&tmp_filepath)?;
 
                 let mime_type = mime_type.map(|a| a.essence_str().to_owned());
 
                 Ok(HttpResponse::Ok().json(json!({
                     "nonce": nonce,
-                    "sha1": hash,
+                    "sha256": hash,
                     "extension": extension.unwrap_or("jpg".to_string()),
                     "mime_type": mime_type.unwrap_or("application/octet-stream".to_string()),
                     "dindex": dir_index
@@ -263,7 +324,7 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
     }
 }
 
-/// Moves the given file, renaming it with its SHA1 hash as a file name.
+/// Moves the given file, renaming it with its SHA256 hash as a file name.
 ///
 /// # Arguments
 ///
@@ -287,7 +348,7 @@ fn move_by_hash(src_path: &str) -> Result<String, io::Error> {
         .unwrap_or_else(|| "jpg");
 
     let mut file = File::open(src_path)?;
-    let hash = crypto::get_sha1_file(&mut file)?;
+    let hash = crypto::get_sha256_file(&mut file)?;
 
     path.set_file_name(format!("{}.{}", hash, extension));
 
@@ -304,6 +365,65 @@ fn move_by_hash(src_path: &str) -> Result<String, io::Error> {
 async fn get_nonce() -> ApiResult {
     let a_nonce = nonce::nonce();
     Ok(HttpResponse::Ok().body(a_nonce.to_string()))
+}
+
+// Rate limiting middleware
+#[derive(Clone)]
+pub struct RateLimitMiddleware {
+    rate_limiter: RateLimiter,
+}
+
+impl RateLimitMiddleware {
+    pub fn new(max_requests: usize, window: Duration) -> Self {
+        Self {
+            rate_limiter: RateLimiter::new(max_requests, window),
+        }
+    }
+}
+
+impl<S, B> Transform<S, ServiceRequest> for RateLimitMiddleware
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = actix_web::Error>,
+    S::Future: 'static,
+    B: 'static,
+{
+    type Response = ServiceResponse<B>;
+    type Error = actix_web::Error;
+    type InitError = ();
+    type Transform = RateLimitMiddlewareService<S>;
+    type Future = Ready<Result<Self::Transform, Self::InitError>>;
+
+    fn new_transform(&self, service: S) -> Self::Future {
+        ready(Ok(RateLimitMiddlewareService {
+            service,
+            rate_limiter: self.rate_limiter.clone(),
+        }))
+    }
+}
+
+pub struct RateLimitMiddlewareService<S> {
+    service: S,
+    rate_limiter: RateLimiter,
+}
+
+impl<S, B> Service<ServiceRequest> for RateLimitMiddlewareService<S>
+where
+    S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = actix_web::Error>,
+    S::Future: 'static,
+    B: 'static,
+{
+    type Response = ServiceResponse<B>;
+    type Error = actix_web::Error;
+    type Future = Either<S::Future, Ready<Result<ServiceResponse<B>, actix_web::Error>>>;
+
+    forward_ready!(service);
+
+    fn call(&self, req: ServiceRequest) -> Self::Future {
+        if let Err(e) = self.rate_limiter.check_rate_limit(&req) {
+            return Either::Right(ready(Err(e)));
+        }
+        Either::Left(self.service.call(req))
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -357,14 +477,18 @@ async fn main() -> Result<()> {
     let bind = format!("{}:{}", args.listen, args.port);
     println!("Listening on {}", bind);
 
+    // Configure rate limiting: 10 requests per minute per IP
+    let rate_limiter = RateLimitMiddleware::new(10, Duration::from_secs(60));
+
     if cors_allow_all {
         debug!("CORS_ALLOW_ALL is set to true. Allowing all origins.");
-        HttpServer::new(|| {
+        HttpServer::new(move || {
             let cors = Cors::default()
                 .allow_any_origin()
                 .allow_any_header()
                 .allow_any_method();
             App::new()
+                .wrap(rate_limiter.clone())
                 .wrap(cors)
                 .wrap(middleware::Logger::default())
                 .route("/get_nonce", web::get().to(get_nonce))
@@ -376,8 +500,9 @@ async fn main() -> Result<()> {
         .run()
         .await?;
     } else {
-        HttpServer::new(|| {
+        HttpServer::new(move || {
             App::new()
+                .wrap(rate_limiter.clone())
                 .wrap(middleware::Logger::default())
                 .route("/get_nonce", web::get().to(get_nonce))
                 // @deprecated: `/image` is deprecated, use `/upload` instead
