@@ -183,9 +183,9 @@ async fn save_file(req: HttpRequest, mut payload: Multipart) -> ApiResult {
 
     if let Ok(Some(mut field)) = payload.try_next().await {
         debug!("field: {:?}", &field);
-        let content = field.content_disposition();
-        let filename = content
-            .get_filename()
+        let filename = field
+            .content_disposition()
+            .and_then(|cd| cd.get_filename())
             .ok_or_else(|| ErrorBadRequest("No filename in content disposition"))?;
 
         debug!("filename: {}", filename);
