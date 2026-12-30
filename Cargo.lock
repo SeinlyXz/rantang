@@ -1455,24 +1455,27 @@ dependencies = [
 
 [[package]]
 name = "rantang"
-version = "0.0.16"
+version = "0.0.22"
 dependencies = [
  "actix-cors",
  "actix-multipart",
  "actix-rt",
  "actix-web",
  "anyhow",
+ "base64",
  "clap",
  "dotenvy",
  "env_logger",
  "futures",
  "hex",
  "hmac",
+ "httpdate",
  "image",
  "log",
  "mime_guess",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
 ]
 
