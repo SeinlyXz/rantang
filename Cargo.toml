@@ -1,6 +1,6 @@
 [package]
 name = "rantang"
-version = "0.0.16"
+version = "0.0.22"
 authors = ["Robin Syihab <@anvie>"]
 edition = "2018"
 

@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "rantang"
-version = "0.0.16"
+version = "0.0.22"
 dependencies = [
  "actix-cors",
  "actix-multipart",
