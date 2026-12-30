@@ -1,33 +1,41 @@
 use actix_web::http::header::ToStrError;
-
+use actix_web::http::StatusCode;
 use actix_web::{error, HttpResponse, ResponseError};
 use anyhow::{anyhow, Error as AnyhowError};
-
 use image::ImageError;
 use log::debug;
 use serde_json::json;
 use std::io;
 
 #[derive(Debug)]
-pub struct MyError(AnyhowError);
+pub struct MyError {
+    status: StatusCode,
+    inner: AnyhowError,
+}
 
 pub type ApiResult = Result<HttpResponse, MyError>;
 
 impl std::fmt::Display for MyError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.inner)
     }
 }
 
 impl From<AnyhowError> for MyError {
     fn from(error: AnyhowError) -> Self {
-        Self(error)
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            inner: error,
+        }
     }
 }
 
 impl From<io::Error> for MyError {
     fn from(error: io::Error) -> Self {
-        Self(anyhow!("{}", error))
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            inner: anyhow!("{}", error),
+        }
     }
 }
 
@@ -36,29 +44,32 @@ where
     T: std::fmt::Debug + std::fmt::Display,
 {
     fn from(error: actix_web::error::InternalError<T>) -> Self {
-        Self(anyhow!("{}", error))
+        let status = error.status_code();
+        Self {
+            status,
+            inner: anyhow!("{}", error),
+        }
     }
 }
 
 impl From<actix_web::error::Error> for MyError {
     fn from(error: actix_web::error::Error) -> Self {
-        Self(anyhow!("{}", error))
+        let status = error.as_response_error().status_code();
+        Self {
+            status,
+            inner: anyhow!("{}", error),
+        }
     }
 }
 
 impl ResponseError for MyError {
+    fn status_code(&self) -> StatusCode {
+        self.status
+    }
+
     fn error_response(&self) -> HttpResponse {
-        let status_code = if self.0.is::<std::io::Error>() {
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
-        } else if self.0.is::<serde_json::Error>() {
-            actix_web::http::StatusCode::BAD_REQUEST
-        } else {
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
-        };
-
         let error_json = json!({ "error": self.to_string() });
-
-        HttpResponse::build(status_code).json(error_json)
+        HttpResponse::build(self.status).json(error_json)
     }
 }
 
